@@ -933,18 +933,18 @@ export function SettingsNetwork() {
       {
         id: "masque",
         name: t("settings.network.protocol.masque"),
-        label: t("settings.network.protocol.masque.label"),
         description: t("settings.network.protocol.masque.description"),
       },
       {
         id: "wireguard",
         name: t("settings.network.protocol.wireguard"),
+        label: t("settings.network.protocol.wireguard.label"),
         description: t("settings.network.protocol.wireguard.description"),
       },
     ],
   )
 
-  const warpProtocol = () => page.rotation?.warpProtocol ?? "masque"
+  const warpProtocol = () => page.rotation?.warpProtocol ?? "wireguard"
 
   const missingDependency = (mode: NetworkMode) => {
     const required = requiredDependencyIds(mode, warpProtocol())

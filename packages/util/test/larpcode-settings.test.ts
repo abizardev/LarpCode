@@ -62,7 +62,7 @@ describe("LarpCode settings", () => {
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
-      warpProtocol: "masque",
+      warpProtocol: "wireguard",
       resumeAfterRotation: true,
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
@@ -167,7 +167,7 @@ describe("LarpCode settings", () => {
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
-      warpProtocol: "masque",
+      warpProtocol: "wireguard",
       resumeAfterRotation: true,
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
@@ -202,7 +202,7 @@ describe("LarpCode settings", () => {
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
-      warpProtocol: "masque",
+      warpProtocol: "wireguard",
       resumeAfterRotation: true,
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
@@ -216,8 +216,8 @@ describe("LarpCode settings", () => {
     })
   })
 
-  test("persists and validates warpProtocol with MASQUE as the default", () => {
-    expect(settings.resolved().warpProtocol).toBe("masque")
+  test("persists and validates warpProtocol with WireGuard as the default", () => {
+    expect(settings.resolved().warpProtocol).toBe("wireguard")
     expect(settings.sources().warpProtocol).toBe("default")
     expect(() => settings.set({ warpProtocol: "quic" as "masque" })).toThrow(
       "warpProtocol must be wireguard or masque",

@@ -235,8 +235,8 @@ export function DialogLarpcodeSettings() {
               value: "warpProtocol",
               description:
                 protocol === "masque"
-                  ? "MASQUE is the default and uses the usque HTTP/3 sidecar. If MASQUE exit IPs start hitting limits, try switching to WireGuard."
-                  : "WireGuard uses wireproxy with wgcf. Switch to MASQUE for the default usque HTTP/3 sidecar.",
+                  ? "MASQUE uses the usque HTTP/3 sidecar. Switch to WireGuard (the default) if MASQUE exit IPs start hitting limits."
+                  : "WireGuard is the default and uses wireproxy with wgcf. Switch to MASQUE if WireGuard is blocked on your network.",
               keywords: "warp protocol masque wireguard usque quic http3 sidecar",
               footer: warpProtocolLabel(protocol),
               choice: true,

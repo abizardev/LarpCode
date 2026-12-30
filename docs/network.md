@@ -76,10 +76,13 @@ Transport details:
   proxy behavior alone in Direct.
 - **WARP** uses an authenticated loopback HTTP CONNECT listener for
   native/Bun requests and passes the same HTTP proxy to curl-impersonate with
-  `-x`. MASQUE (the default) runs `usque l4-http-proxy`; WireGuard runs
-  `wireproxy` and also exposes a loopback SOCKS5 listener. MASQUE is
-  CONNECT-only. There is no silent protocol fallback between MASQUE and
-  WireGuard; a failed WARP tunnel fails closed.
+  `-x`. WireGuard (the default) runs `wireproxy` and also exposes a loopback
+  SOCKS5 listener; MASQUE runs `usque l4-http-proxy` and is CONNECT-only.
+  The only silent protocol switch is inside rotation: when MASQUE rotation
+  cannot produce a new exit identity (same colo NAT pool) or MASQUE
+  registration is cooling down, rotation falls back to WireGuard and keeps
+  the MASQUE tunnel as the floor on failure. Setup never silently switches
+  protocols; a failed WARP tunnel fails closed.
 - **Tor** uses the ephemeral loopback SOCKS5 listener (`socks5://` for Bun,
   `socks5h://` for curl-impersonate) for `opencode.ai` hosts only. Kilo Free
   and BYOK provider requests are direct under Tor and are never rotated by the
@@ -287,7 +290,7 @@ key is absent the default is off and backup summaries/restores are unchanged.
 A tunnel is only `ready` after it is actually proven to carry traffic from
 LarpCode's chosen exit, not merely after a process starts.
 
-- **WARP (MASQUE, default)** (`packages/util/src/larpcode-masque.ts`):
+- **WARP (MASQUE)** (`packages/util/src/larpcode-masque.ts`):
   1. `usque register --accept-tos --config <dir>/usque-config.json` creates an
      app-scoped identity. Registration uses the same 15-minute rate-limit
      backoff (`registration-backoff.json`), reuses
@@ -566,7 +569,7 @@ Pinned versions live in `packages/util/src/larpcode-egress-manifest.ts`:
 
 | Dependency | Version | Source | Notes |
 | --- | --- | --- | --- |
-| `usque` | 5.0.0 | `Diniboy1123/usque` release `v5.0.0` | WARP MASQUE (default) HTTP/3 sidecar; Windows x64, Linux x64/arm64, macOS x64/arm64; no Windows arm64 build (switch to WireGuard, Tor, or Direct) |
+| `usque` | 5.0.0 | `Diniboy1123/usque` release `v5.0.0` | WARP MASQUE HTTP/3 sidecar; Windows x64, Linux x64/arm64, macOS x64/arm64; no Windows arm64 build (switch to WireGuard, Tor, or Direct) |
 | `wireproxy` | 1.1.3 | `windtf/wireproxy` release `v1.1.3` | WARP WireGuard HTTP/SOCKS proxy; Windows x64, Linux x64/arm64, macOS x64/arm64; no Windows arm64 build (use MASQUE, Tor, or Direct) |
 | `wgcf` | 2.3.1 | `ViRb3/wgcf` release `v2.3.1` | WARP WireGuard registration; Windows x64/arm64, Linux x64/arm64, macOS x64/arm64 |
 | `tor` | 16.0.1 | Tor Expert Bundle archive | Windows x86_64, Linux x86_64/aarch64, macOS x86_64/aarch64 |
@@ -710,10 +713,15 @@ default, or `wireguard`), `LARPCODE_AUTO_ROTATE`,
   when LarpCode closes.”
 - Tor: "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
 
-The **WARP protocol** selector defaults to MASQUE and keeps WireGuard available
-for rollback. If MASQUE exit IPs start getting limited, the UI and service
-errors tell you to try switching the WARP protocol to WireGuard. The switch is
-explicit; LarpCode never silently falls back between protocols or to Tor.
+The **WARP protocol** selector defaults to WireGuard and keeps MASQUE
+available for networks that block UDP. WireGuard registrations receive
+per-device tunnel identities that rotate to fresh egress addresses across
+the Anycast endpoint pool; MASQUE exits share the serving colo's small NAT
+pool, so MASQUE rotation can be unable to produce a new identity. When that
+happens during rotation (or while MASQUE registration is cooling down after
+a 429), rotation falls back to WireGuard and persists the switch; setup
+never silently switches protocols, and there is never a silent fallback to
+Tor.
 
 Encrypted backups (`larpcode backup export|restore` or **Settings → Backup**)
 include LarpCode settings, Auto JB sets, and local drop-in files. They never

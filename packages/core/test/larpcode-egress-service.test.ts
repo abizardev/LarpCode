@@ -953,7 +953,7 @@ describe("egress rotation", () => {
   })
 })
 
-describe("WARP protocol selection (MASQUE default)", () => {
+describe("WARP protocol selection (explicit MASQUE)", () => {
   const masqueTunnel = {
     dir: root,
     configPath: path.join(root, "usque-config.json"),
@@ -966,8 +966,9 @@ describe("WARP protocol selection (MASQUE default)", () => {
     exitIp: "2a09:bac5:50a:36e6::578:6",
   }
 
-  test("defaults to MASQUE setup and appends the WireGuard switch hint to identity failures", async () => {
+  test("uses MASQUE setup when selected and appends the WireGuard switch hint to identity failures", async () => {
     process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
     let setupWarpCalls = 0
     let setupMasqueCalls = 0
     service._resetEgressServiceForTests({
@@ -1002,6 +1003,7 @@ describe("WARP protocol selection (MASQUE default)", () => {
 
   test("does not append the protocol switch hint to unrelated startup failures", async () => {
     process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
     service._resetEgressServiceForTests({
       stopWarp: async () => {},
       stopMasque: async () => {},
@@ -1017,6 +1019,7 @@ describe("WARP protocol selection (MASQUE default)", () => {
 
   test("MASQUE trace timeouts explain retry and diagnostics paths", async () => {
     process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
     service._resetEgressServiceForTests({
       stopWarp: async () => {},
       stopMasque: async () => {},
@@ -1093,6 +1096,7 @@ describe("WARP protocol selection (MASQUE default)", () => {
 
   test("rotation keeps using the live tunnel protocol even if settings change", async () => {
     process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
     let rotateMasqueCalls = 0
     let rotateWarpCalls = 0
     service._resetEgressServiceForTests({
@@ -1135,6 +1139,7 @@ describe("WARP protocol selection (MASQUE default)", () => {
 
   test("MASQUE rotation failures on identity limits include the protocol switch hint", async () => {
     process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
     state.setEgressSnapshot({
       mode: "warp",
       phase: "ready",
@@ -1148,6 +1153,13 @@ describe("WARP protocol selection (MASQUE default)", () => {
         status: "failed" as const,
         step: "same-ip",
         error: "WARP returned the same egress IPv6 /64 prefix as before rotation.",
+        ip_before: masqueTunnel.exitIp,
+        steps: [],
+      }),
+      rotateWarp: async () => ({
+        status: "failed" as const,
+        step: "handshake",
+        error: "WARP handshake did not complete",
         ip_before: masqueTunnel.exitIp,
         steps: [],
       }),
@@ -1172,9 +1184,106 @@ describe("WARP protocol selection (MASQUE default)", () => {
     })
   })
 
-  test("MASQUE registration backoff names usque and suggests switching to WireGuard", async () => {
+  test("MASQUE identity exhaustion falls back to a WireGuard rotation", async () => {
     process.env.LARPCODE_EGRESS = "warp"
-    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: masqueTunnel.exitIp })
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: masqueTunnel.exitIp,
+      warp: { httpUrl: masqueTunnel.httpUrl, exitIp: masqueTunnel.exitIp },
+    })
+    const wireTunnel = {
+      ...masqueTunnel,
+      configPath: path.join(root, "wireproxy.conf"),
+      pidFile: path.join(root, "wireproxy.pid"),
+      logPath: path.join(root, "wireproxy.log"),
+      socksPort: 43002,
+      socksUrl: "socks5://u:p@127.0.0.1:43002",
+      exitIp: "2a09:bac5:280c:14f0::216:3e",
+    }
+    let stopMasqueCalls = 0
+    let rotateWarpCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {
+        stopMasqueCalls += 1
+      },
+      rotateMasque: async () => ({
+        status: "failed" as const,
+        step: "burned",
+        error: "WARP returned a burned egress address (104.28.193.117).",
+        ip_before: masqueTunnel.exitIp,
+        steps: ["masque pool exhausted"],
+        tunnel: masqueTunnel,
+        keptPrevious: true,
+      }),
+      rotateWarp: async () => {
+        rotateWarpCalls += 1
+        return {
+          status: "rotated" as const,
+          ip_before: masqueTunnel.exitIp,
+          ip_after: wireTunnel.exitIp,
+          steps: ["wg rotated"],
+          tunnel: wireTunnel,
+        }
+      },
+    })
+
+    const outcome = await service.rotateEgress(undefined, { manual: true })
+    expect(rotateWarpCalls).toBe(1)
+    expect(stopMasqueCalls).toBe(1)
+    expect(outcome).toMatchObject({
+      status: "rotated",
+      mode: "warp",
+      ip_before: masqueTunnel.exitIp,
+      ip_after: wireTunnel.exitIp,
+    })
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "warp",
+      phase: "ready",
+      exitIp: wireTunnel.exitIp,
+    })
+    const settings = await import("@opencode/util/larpcode-settings")
+    delete process.env.LARPCODE_WARP_PROTOCOL
+    expect(settings.resolved().warpProtocol).toBe("wireguard")
+    expect(settings.sources().warpProtocol).toBe("file")
+  })
+
+  test("MASQUE backoff switch failure keeps the live MASQUE tunnel ready", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
+    const wireExitIp = "2a09:bac5:280d:1c82::2d7:5"
+    let rotateMasqueCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      setupMasque: async () => ({ ok: true as const, tunnel: masqueTunnel }),
+      rotateMasque: async () => {
+        rotateMasqueCalls += 1
+        const exitIp = wireExitIp
+        return {
+          status: "rotated" as const,
+          ip_before: masqueTunnel.exitIp,
+          ip_after: exitIp,
+          steps: [],
+          tunnel: { ...masqueTunnel, exitIp },
+        }
+      },
+      rotateWarp: async () => ({
+        status: "failed" as const,
+        step: "register",
+        error: "wgcf register is cooling down after Cloudflare rate limiting. Try again in 10 min, or use Tor or Direct.",
+        ip_before: masqueTunnel.exitIp,
+        steps: [],
+        retryAfterMs: 600_000,
+      }),
+    })
+    expect(await service.applyEgressMode("warp")).toMatchObject({
+      ok: true,
+      state: { phase: "ready", exitIp: masqueTunnel.exitIp },
+    })
+
     const backoffFile = path.join(
       root,
       "opencode",
@@ -1192,20 +1301,87 @@ describe("WARP protocol selection (MASQUE default)", () => {
     )
     try {
       const outcome = await service.rotateEgress(undefined, { manual: true })
-      expect(outcome).toMatchObject({
-        status: "failed",
-        mode: "warp",
-        step: "register",
-        ip_before: masqueTunnel.exitIp,
-        ip_after: null,
-      })
-      expect(outcome.error).toContain("usque register is cooling down")
-      expect(outcome.error).toContain("switch the WARP protocol to WireGuard in Network settings")
-      expect(outcome.retryAfterMs).toBeGreaterThan(0)
+      expect(rotateMasqueCalls).toBe(0)
+      expect(outcome).toMatchObject({ status: "failed", mode: "warp", step: "register" })
+      // The live MASQUE tunnel must survive a failed WireGuard attempt:
+      // phase stays ready on the MASQUE exit instead of dropping to failed.
       expect(state.getEgressSnapshot()).toMatchObject({
         mode: "warp",
         phase: "ready",
         exitIp: masqueTunnel.exitIp,
+      })
+
+      // The active protocol is still MASQUE, so the next rotation (backoff
+      // cleared) goes through rotateMasque again, not rotateWarp.
+      fs.rmSync(backoffFile, { force: true })
+      const second = await service.rotateEgress(undefined, { manual: true })
+      expect(second.status).toBe("rotated")
+      expect(rotateMasqueCalls).toBe(1)
+    } finally {
+      fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
+        recursive: true,
+        force: true,
+      })
+    }
+  })
+
+  test("MASQUE registration backoff rotates over WireGuard instead of failing", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: masqueTunnel.exitIp })
+    const backoffFile = path.join(
+      root,
+      "opencode",
+      "larpcode",
+      "egress",
+      service.egressOwner(),
+      "warp",
+      "registration-backoff.json",
+    )
+    fs.mkdirSync(path.dirname(backoffFile), { recursive: true })
+    fs.writeFileSync(
+      backoffFile,
+      JSON.stringify({ at: Date.now(), until: Date.now() + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    const wireTunnel = {
+      ...masqueTunnel,
+      configPath: path.join(root, "wireproxy.conf"),
+      pidFile: path.join(root, "wireproxy.pid"),
+      logPath: path.join(root, "wireproxy.log"),
+      socksPort: 43002,
+      socksUrl: "socks5://u:p@127.0.0.1:43002",
+      exitIp: "2a09:bac5:280d:1c82::2d7:5",
+    }
+    let rotateMasqueCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      rotateMasque: async () => {
+        rotateMasqueCalls += 1
+        throw new Error("must not rotate MASQUE while registration is cooling down")
+      },
+      rotateWarp: async () => ({
+        status: "rotated" as const,
+        ip_before: masqueTunnel.exitIp,
+        ip_after: wireTunnel.exitIp,
+        steps: [],
+        tunnel: wireTunnel,
+      }),
+    })
+    try {
+      const outcome = await service.rotateEgress(undefined, { manual: true })
+      expect(rotateMasqueCalls).toBe(0)
+      expect(outcome).toMatchObject({
+        status: "rotated",
+        mode: "warp",
+        ip_before: masqueTunnel.exitIp,
+        ip_after: wireTunnel.exitIp,
+      })
+      expect(state.getEgressSnapshot()).toMatchObject({
+        mode: "warp",
+        phase: "ready",
+        exitIp: wireTunnel.exitIp,
       })
     } finally {
       fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
@@ -1372,6 +1548,7 @@ describe("egress rotation not-running guard", () => {
 describe("cancelled tunnel startup cleanup", () => {
   test("cancelled MASQUE startup stops partial children when setup later reports failure", async () => {
     process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "masque"
     let releaseSetup!: (result: { ok: false; step: string; error: string }) => void
     const gate = new Promise<{ ok: false; step: string; error: string }>((resolve) => {
       releaseSetup = resolve

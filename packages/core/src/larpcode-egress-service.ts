@@ -174,7 +174,7 @@ const MASQUE_SWITCH_HINT = "Try switching the WARP protocol to WireGuard in Netw
 const MASQUE_TRACE_TIMEOUT_HINT =
   "The WARP tunnel did not complete Cloudflare's readiness trace in time. Retry setup or Test connection; if it keeps timing out, switch the WARP protocol to WireGuard in Network settings, switch to Direct, or copy the diagnostics report for debugging."
 const WIREGUARD_TRACE_TIMEOUT_HINT =
-  "The WARP tunnel did not complete Cloudflare's readiness trace in time. Retry setup or Test connection; if it keeps timing out, switch to Tor or Direct in Network settings, or copy the diagnostics report for debugging."
+  "The WARP tunnel did not complete Cloudflare's readiness trace in time. Retry setup or Test connection; if it keeps timing out, switch the WARP protocol to MASQUE, switch to Tor or Direct in Network settings, or copy the diagnostics report for debugging."
 const MASQUE_HINT_STEPS = new Set(["register", "burned", "same-ip", "rate-limit", "trace", "dependency", "install-usque"])
 
 function withMasqueHint(protocol: WarpProtocol, step: string | undefined, error: string): string {
@@ -1483,7 +1483,17 @@ export async function rotateEgress(
     if (isCancelled(token)) return skipped(steps)
     try {
       const settings = LarpcodeSettings.resolved()
-      const warpProtocol = activeWarpProtocol ?? settings.warpProtocol
+      let warpProtocol = activeWarpProtocol ?? settings.warpProtocol
+      let switchedToWireGuard = false
+      let masqueTunnelBeforeSwitch: WarpTunnel | undefined
+      const persistSwitchedProtocol = () => {
+        if (!switchedToWireGuard) return
+        try {
+          LarpcodeSettings.set({ warpProtocol: "wireguard" })
+        } catch {
+          /* persisting the switched protocol is best effort */
+        }
+      }
       // Prefer the tunnel that is actually live when the persisted file and the
       // snapshot disagree; otherwise a manual/auto rotation could stop the live
       // tunnel and start a different mode.
@@ -1518,7 +1528,18 @@ export async function rotateEgress(
       }
       if (mode === "warp") {
         const backoff = registrationBackoffRemaining(warpStateDir(egressOwner()))
-        if (backoff > 0) {
+        if (backoff > 0 && warpProtocol === "masque") {
+          // MASQUE registration is cooling down after a Cloudflare 429, but a
+          // WireGuard rotation can still succeed without a fresh
+          // registration when a wgcf account already exists (in-place key
+          // rotation), and a WireGuard registration is a different budget
+          // than the exhausted usque one in the common case. Rotate over
+          // WireGuard for this call instead of failing the chat outright.
+          writeDiag(`[egress] masque registration backoff; rotating warp over WireGuard`)
+          masqueTunnelBeforeSwitch = activeWarp
+          warpProtocol = "wireguard"
+          switchedToWireGuard = true
+        } else if (backoff > 0) {
           const minutes = Math.max(1, Math.ceil(backoff / 60_000))
           const registrar = warpProtocol === "masque" ? "usque register" : "wgcf register"
           const guidance =
@@ -1626,15 +1647,111 @@ export async function rotateEgress(
           { ip_before: outcome.ip_before },
         )
       }
+      // MASQUE exits come from the serving colo's small NAT pool, so a
+      // MASQUE rotation can be unable to produce a new identity at all:
+      // every candidate is the current or a burned egress address, and
+      // registrations are rate-limited. WireGuard registrations get
+      // per-device tunnel identities across the Anycast endpoint pool, so
+      // fall back to one WireGuard rotation before reporting failure. The
+      // restored MASQUE tunnel (when present) stays as the floor if the
+      // fallback also fails.
+      if (
+        warpProtocol === "masque" &&
+        outcome.status === "failed" &&
+        (outcome.step === "same-ip" || outcome.step === "burned" || outcome.step === "register")
+      ) {
+        const fallback = await operations.rotateWarp({
+          owner: egressOwner(),
+          ipBefore: outcome.ip_before ?? current.exitIp ?? null,
+          log: (line) => writeDiag(line),
+          onInstalling: (info) => {
+            if (isCancelled(token)) return
+            updateEgressSnapshot((snap) => ({
+              ...snap,
+              installing: info,
+              step: info ? `Installing ${info.name} ${info.version}` : snap.step,
+            }))
+          },
+          cancelled: () => isCancelled(token),
+          maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
+        })
+        if (isCancelled(token) || (fallback.status === "failed" && fallback.step === "cancelled")) {
+          if (!supersededTunnelCleanup(token)) {
+            activeWarp = undefined
+            activeWarpProtocol = undefined
+            try {
+              await operations.stopWarp(egressOwner())
+            } catch {
+              /* cancelled fallback cleanup is best effort */
+            }
+          }
+          return rotationFailure(
+            "warp",
+            "cancelled",
+            "WARP rotation was cancelled because egress switched to Direct.",
+            current,
+            [...steps, ...outcome.steps, ...fallback.steps],
+            { ip_before: outcome.ip_before },
+          )
+        }
+        if (fallback.status !== "failed" && fallback.tunnel) {
+          const at = Date.now()
+          writeDiag(`[egress] masque rotation exhausted; WireGuard fallback rotated ip=${fallback.tunnel.exitIp}`)
+          try {
+            await operations.stopMasque(egressOwner())
+          } catch {
+            /* the WireGuard tunnel is already verified; stale MASQUE stop is best effort */
+          }
+          activeWarp = fallback.tunnel
+          activeWarpProtocol = "wireguard"
+          switchedToWireGuard = true
+          persistSwitchedProtocol()
+          setEgressSnapshot({
+            mode: "warp",
+            phase: "ready",
+            warp: warpSnapshotEndpoint(fallback.tunnel),
+            exitIp: fallback.ip_after ?? fallback.tunnel.exitIp,
+            verifiedAt: at,
+            rotatedAt: at,
+            step: undefined,
+            error: undefined,
+            retryable: undefined,
+            installing: undefined,
+            ...historyFields(current),
+          })
+          logRotation({
+            at,
+            mode: "warp",
+            status: fallback.status,
+            ipBefore: fallback.ip_before,
+            ipAfter: fallback.ip_after,
+          })
+          return {
+            status: fallback.status,
+            mode: "warp",
+            ip_before: fallback.ip_before,
+            ip_after: fallback.ip_after,
+            steps: [...steps, ...outcome.steps, "masque identity exhausted; fell back to WireGuard rotation", ...fallback.steps],
+          }
+        }
+        writeDiag(
+          `[egress] WireGuard fallback rotation failed step=${fallback.status === "failed" ? fallback.step : fallback.status}: ${fallback.status === "failed" ? fallback.error : "no tunnel returned"}`,
+        )
+      }
       const now = Date.now()
       if (outcome.status === "failed") {
         const failureError = withMasqueHint(warpProtocol, outcome.step, outcome.error)
-        const kept = outcome.tunnel ?? (outcome.keptPrevious ? activeWarp : undefined)
+        // A WireGuard rotation never stops the MASQUE tunnel (separate pid
+        // files), so after a backoff switch the live MASQUE tunnel is the
+        // floor when the WireGuard attempt fails without one of its own.
+        const kept =
+          outcome.tunnel ?? (outcome.keptPrevious ? activeWarp : undefined) ?? masqueTunnelBeforeSwitch
         if (kept) {
           // The previous WARP connection survived a failed rotation; keep WARP
           // ready and report the rotation failure instead of dropping the tunnel.
           activeWarp = kept
-          activeWarpProtocol = warpProtocol
+          activeWarpProtocol = kept === masqueTunnelBeforeSwitch ? "masque" : warpProtocol
+          if (kept !== masqueTunnelBeforeSwitch) persistSwitchedProtocol()
           setEgressSnapshot({
             mode: "warp",
             phase: "ready",
@@ -1682,6 +1799,7 @@ export async function rotateEgress(
       }
       activeWarp = outcome.tunnel
       activeWarpProtocol = warpProtocol
+      persistSwitchedProtocol()
       const endpoint = outcome.tunnel ? warpSnapshotEndpoint(outcome.tunnel) : current.warp
       const ipAfter = outcome.ip_after ?? null
       setEgressSnapshot({

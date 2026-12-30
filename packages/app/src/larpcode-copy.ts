@@ -211,14 +211,14 @@ export const LARPCODE_COPY = {
   "settings.network.mode.tor.description": "Only opencode.ai requests use Tor. Other LarpCode traffic is direct.",
   "settings.network.protocol.title": "WARP protocol",
   "settings.network.protocol.masque": "MASQUE",
-  "settings.network.protocol.masque.label": "Default",
   "settings.network.protocol.masque.description":
-    "Uses the usque HTTP/3 sidecar with app-scoped registration. No admin rights or system network changes.",
+    "Uses the usque HTTP/3 sidecar with app-scoped registration. No admin rights or system network changes. Select this if WireGuard is blocked on your network.",
   "settings.network.protocol.wireguard": "WireGuard",
+  "settings.network.protocol.wireguard.label": "Default",
   "settings.network.protocol.wireguard.description":
-    "Uses wireproxy and wgcf. Select this if MASQUE exit IPs keep hitting limits.",
+    "Uses wireproxy and wgcf with per-device tunnel identities that rotate to fresh egress addresses.",
   "settings.network.protocol.hint":
-    "MASQUE is the default. If MASQUE exit IPs start getting limited, try switching to WireGuard.",
+    "WireGuard is the default. If WARP exit IPs start getting limited, try switching to MASQUE.",
   "settings.network.warpRoute.title": "WARP route",
   "settings.network.warpRoute.description":
     "Optional. Route WARP registration through an upstream HTTP(S) or SOCKS proxy, and prefer specific Cloudflare WARP endpoints (host:port, one per line). Leave blank to use the default anycast pool.",

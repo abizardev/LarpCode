@@ -999,6 +999,39 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
   const isIdentityFailure = (failure: Failure) => failure.step === "same-ip" || failure.step === "burned"
   let rekeyed = false
   let lastRotatedText: string | undefined
+  let keyTunnelAttempts = 0
+  let keyTunnelIdentityFailures = 0
+
+  // Restore the previous (or latest rekeyed) identity after a failed attempt
+  // sequence. Returns a finished rotation outcome when a tunnel was restored
+  // or the caller was cancelled; undefined when no restore was possible.
+  const restorePrevious = async (failure: Failure | undefined): Promise<WarpRotationOutcome | undefined> => {
+    if (!stoppedCurrent) return undefined
+    // After a successful in-place key rotation the old account key is no
+    // longer valid server-side, so restore the latest rotated config instead.
+    const rotatedText = lastRotatedText
+    const restoredRotated = rekeyed && rotatedText !== undefined
+    const restoreText = restoredRotated ? rotatedText : previousText
+    let restoreCandidatePath = restorePath
+    if (restoredRotated && rotatedText) {
+      const restoreTrial = stageTrialConfig(dir, "restore", rotatedText)
+      restoreCandidatePath = restoreTrial.ok ? restoreTrial.configPath : undefined
+      if (!restoreTrial.ok) step(`restore rotated config failed step=config error=${restoreTrial.error}`)
+    }
+    if (!restoreCandidatePath || !restoreText) return undefined
+    step(restoredRotated ? "restore rotated identity" : "restore previous identity")
+    const restored = await startProxyAcrossEndpoints(deps.usque, options, dir, restoreCandidatePath, "previous", log)
+    if (restored.ok) {
+      promoteConfig(dir, restoreText)
+      const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
+      return restoredWarpRotation(ipBefore, restored.tunnel, failure, retryAfterMs, steps, restoredRejection)
+    }
+    if (restoredRotated) rollbackConfig(cachedPath, cachedText)
+    if (restored.step === "cancelled" || cancelled()) return cancelledOutcome()
+    if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
+    step(`${restoredRotated ? "rotated" : "previous"} identity failed step=${restored.step} error=${restored.error}`)
+    return undefined
+  }
 
   try {
     // First try Cloudflare's same-registration key rotation (`usque enroll
@@ -1068,6 +1101,8 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
         }
         rollbackConfig(cachedPath, cachedText)
         if (rotatedResult.step === "cancelled" || cancelled()) return cancelledOutcome()
+        keyTunnelAttempts += 1
+        if (isIdentityFailure(rotatedResult)) keyTunnelIdentityFailures += 1
         if (isIdentityFailure(rotatedResult)) identityFailure = rotatedResult
         if (rotatedResult.retryAfterMs !== undefined) retryAfterMs = rotatedResult.retryAfterMs
         step(`rotated profile failed step=${rotatedResult.step} error=${rotatedResult.error}`)
@@ -1079,12 +1114,38 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
 
     if (cancelled()) return cancelledOutcome(keptPrevious())
 
-    step("register fresh usque identity")
-    const fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
+    // A fresh usque registration lands on the same Cloudflare colo and its
+    // small egress NAT pool, so once every in-place key rotation was rejected
+    // on identity grounds, registering fresh identities only burns the
+    // registration rate limit. Skip it and restore the previous tunnel; the
+    // egress service falls back to the WireGuard protocol for a new identity.
+    const identityPoolExhausted =
+      rekeyed &&
+      keyTunnelAttempts >= MAX_IN_PLACE_KEY_ROTATIONS &&
+      keyTunnelIdentityFailures === keyTunnelAttempts &&
+      identityFailure !== undefined
+    let fresh: Awaited<ReturnType<typeof registerIdentity>>
+    if (identityPoolExhausted && identityFailure) {
+      step("register fresh usque identity skipped: MASQUE exit identity pool exhausted")
+      fresh = {
+        ok: false,
+        step: identityFailure.step,
+        error: identityFailure.error,
+        ...(identityFailure.retryAfterMs !== undefined ? { retryAfterMs: identityFailure.retryAfterMs } : {}),
+      }
+    } else {
+      step("register fresh usque identity")
+      fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
+    }
     if (!fresh.ok) {
       rmSync(tempConfigPath(dir, "fresh"), { force: true })
       if (cancelled() || fresh.step === "cancelled") return cancelledOutcome(keptPrevious())
       step(`register failed step=${fresh.step} error=${fresh.error}`)
+      // A failed registration (for example Cloudflare 429 after the live
+      // tunnel was already stopped for a key rotation) must not leave WARP
+      // dead: restore the previous identity when one exists.
+      const restoredOutcome = await restorePrevious(fresh)
+      if (restoredOutcome) return restoredOutcome
       return {
         status: "failed",
         step: fresh.step,
@@ -1184,46 +1245,8 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
       }
 
       if (cancelled()) return cancelledOutcome()
-      // After a successful in-place key rotation the old account key is no
-      // longer valid server-side, so restore the latest rotated config instead.
-      const rotatedText = lastRotatedText
-      const restoredRotated = rekeyed && rotatedText !== undefined
-      let restoreText = restoredRotated ? rotatedText : previousText
-      let restoreCandidatePath = restorePath
-      if (restoredRotated && rotatedText) {
-        const restoreTrial = stageTrialConfig(dir, "restore", rotatedText)
-        restoreCandidatePath = restoreTrial.ok ? restoreTrial.configPath : undefined
-        if (!restoreTrial.ok) step(`restore rotated config failed step=config error=${restoreTrial.error}`)
-      }
-      if (restoreCandidatePath && restoreText) {
-        step(restoredRotated ? "restore rotated identity" : "restore previous identity")
-        const restored = await startProxyAcrossEndpoints(
-          deps.usque,
-          options,
-          dir,
-          restoreCandidatePath,
-          "previous",
-          log,
-        )
-        if (restored.ok) {
-          promoteConfig(dir, restoreText)
-          const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
-          return restoredWarpRotation(
-            ipBefore,
-            restored.tunnel,
-            identityFailure ?? firstFailure,
-            retryAfterMs,
-            steps,
-            restoredRejection,
-          )
-        }
-        if (restoredRotated) rollbackConfig(cachedPath, cachedText)
-        if (restored.step === "cancelled" || cancelled()) return cancelledOutcome()
-        if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
-        step(
-          `${restoredRotated ? "rotated" : "previous"} identity failed step=${restored.step} error=${restored.error}`,
-        )
-      }
+      const restoredOutcome = await restorePrevious(identityFailure ?? firstFailure)
+      if (restoredOutcome) return restoredOutcome
     } finally {
       rmSync(tempConfigPath(dir, "fresh"), { force: true })
       rmSync(tempConfigPath(dir, "backup"), { force: true })

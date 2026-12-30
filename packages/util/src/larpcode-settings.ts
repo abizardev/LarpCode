@@ -71,7 +71,12 @@ export const Defaults: Resolved = {
   autoRotateMaxPerHour: 30,
   forceTor: false,
   egress: "direct",
-  warpProtocol: "masque",
+  // WireGuard is the default WARP protocol: its per-device tunnel
+  // identities rotate to fresh egress /64s across the Anycast endpoint
+  // pool, while MASQUE exits share the serving colo's small NAT pool and
+  // often cannot produce a new identity on rotation. MASQUE stays
+  // available as an explicit choice for networks that block UDP.
+  warpProtocol: "wireguard",
   resumeAfterRotation: true,
   egressIdentity: false,
   autoJbCatalogUrl: DEFAULT_AUTO_JB_CATALOG_URL,
